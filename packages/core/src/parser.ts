@@ -24,23 +24,40 @@ const inferSkipReason = (raw: string): SkippedDep["reason"] => {
 };
 
 /**
- * packages 段的类型别名：key 为标准 spec，value 含可选 resolution.tarball，
- * 以及 peerDependencies / peerDependenciesMeta（Phase 1 Peer 储备候选来源）。
+ * packages 段的类型别名：key 为标准 spec，value 含可选 resolution.tarball /
+ * resolution.integrity，以及 peerDependencies / peerDependenciesMeta
+ * （Phase 1 Peer 储备候选来源），以及 os / cpu / libc（P2 平台过滤来源）。
+ *
+ * 重要：os / cpu / libc 位于 packages 段的**顶层**（与 resolution /
+ * peerDependencies 平级，不在 resolution 内），lockfile 形如：
+ *   ```yaml
+ *   /@esbuild/win32-x64@0.21.5:
+ *     resolution: {integrity: ...}
+ *     os: [win32]
+ *     cpu: [x64]
+ *   ```
  * 仅在本模块内部使用，便于 findPrefixedTarball / getPackageMeta 的入参表达。
  */
 type PackagesSegment = Record<
   string,
   | {
-      resolution?: { tarball?: string };
+      resolution?: { tarball?: string; integrity?: string };
       peerDependencies?: Record<string, string>;
       /** 形如 { '@types/node': { optional: true } } */
       peerDependenciesMeta?: Record<string, { optional?: boolean }>;
+      /** 平台过滤用：npm os 字段（packages 段顶层）。形如 ["win32"] / ["!linux"] */
+      os?: readonly string[];
+      /** 平台过滤用：npm cpu 字段（packages 段顶层）。形如 ["x64"] / ["arm64"] */
+      cpu?: readonly string[];
+      /** 平台过滤用：npm libc 字段（packages 段顶层，仅 linux 参与）。形如 ["glibc"] */
+      libc?: readonly string[];
     }
   | undefined
 >;
 
 /**
- * 读取 packages 段中某个包的元信息（resolution / peerDependencies / peerDependenciesMeta）。
+ * 读取 packages 段中某个包的元信息（resolution[tarball|integrity] /
+ * peerDependencies / peerDependenciesMeta）。
  *
  * 查找策略（双层）：
  * 1) 精确命中 packages[resolutionKey]；
@@ -53,7 +70,8 @@ type PackagesSegment = Record<
  * 约定 pnpm 的补丁后缀总是紧跟在 version 后以 `(` 起始，
  * 因此 `${prefix}(` 这一前缀不会误伤 `lodash@4.17.21-beta` 等其他条目。
  *
- * tarball 读取与 peer 声明收集都走此函数，保证 key 解析口径完全一致（single source of truth）。
+ * tarball / integrity 读取与 peer 声明收集都走此函数，
+ * 保证 key 解析口径完全一致（single source of truth）。
  *
  * @param packages pnpm-lock.yaml 的 packages 段
  * @param resolutionKey 纯净 spec，如 `lodash@4.17.21` 或 `@scope/pkg@1.0.0`
@@ -208,7 +226,7 @@ export const parseLockFile = async (
           const resolutionKey = key;
           // resolution / peerDependencies 等元信息统一通过 getPackageMeta 读取，
           // 复用与 tarball 完全一致的“精确命中 + 补丁前缀回退”策略，
-          // 避免 patched 包（key 带 (patch_hash=...) 后缀）取不到 peer 声明。
+          // 避免 patched 包（key 带 (patch_hash=...) 后缀）取不到 peer 声明 / integrity。
           const meta = getPackageMeta(resolvedLockfile.packages, resolutionKey);
           // tarball 查找保留原有两步语义，避免对历史行为产生任何回归：
           //   1) 精确命中 packages[resolutionKey]?.resolution?.tarball；
@@ -219,10 +237,30 @@ export const parseLockFile = async (
             resolvedLockfile.packages?.[resolutionKey]?.resolution?.tarball;
           const tarball =
             exactHit ?? findPrefixedTarball(resolvedLockfile.packages, resolutionKey);
-          // 不可变：始终构造新对象，命中 tarball 时附加该字段，否则保持原样（fallback 交给消费侧）
-          const enriched: PackageInfo = tarball
-            ? { ...parsed, tarball }
-            : parsed;
+          // integrity 走单次 getPackageMeta 即可（与 peer 声明同源，patched 包通过前缀
+          // 回退自然命中），无需复刻 tarball 的两步兜底逻辑。
+          const integrity = meta?.resolution?.integrity;
+          // —— P2：os / cpu / libc 平台字段（与 tarball / integrity 同源走 getPackageMeta）——
+          // 这些字段位于 packages 段顶层（不在 resolution 内），形如 `os: [win32]`。
+          // 复用 getPackageMeta 保证 patched 包（key 带 (patch_hash=...) 后缀）也能取到，
+          // 与 integrity / peer 声明口径完全一致（single source of truth）。
+          const os = meta?.os;
+          const cpu = meta?.cpu;
+          const libc = meta?.libc;
+          // 不可变：始终构造新对象，按命中情况条件附加 tarball / integrity / os / cpu / libc 字段。
+          // exactOptionalPropertyTypes: true 模式下必须用条件展开
+          // （不允许 `{ tarball: tarball ?? undefined }` 这种写法，
+          //  否则等价于显式传 undefined 键，违反 strict 可选属性语义）。
+          // tarball / integrity / os / cpu / libc 任一缺失则不附加该键，
+          // 由消费侧（resolvePackageUrl / downloadTgzFile / matchesCurrentPlatform）决定降级行为。
+          const enriched: PackageInfo = {
+            ...parsed,
+            ...(tarball ? { tarball } : {}),
+            ...(integrity ? { integrity } : {}),
+            ...(os ? { os } : {}),
+            ...(cpu ? { cpu } : {}),
+            ...(libc ? { libc } : {}),
+          };
           packages.push(enriched);
           seenPackages.add(key);
 

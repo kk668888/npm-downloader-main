@@ -7,12 +7,32 @@
  * @property tarball - (Optional) 来自 pnpm-lock.yaml 中 packages 段的
  *   `resolution.tarball`，是镜像源/私有源等场景下的真实下载地址。
  *   缺失时下载侧需要回退到由 name/version 推断出的 URL（parsePackageTgzUrl）。
+ * @property integrity - (Optional) 内容完整性 SRI 字符串，
+ *   来源 = pnpm-lock.yaml 的 `resolution.integrity`，格式 `sha512-<base64>`。
+ *   下载完成后据此对 tgz 字节流做哈希校验，与 pnpm 安装依赖时的完整性校验口径一致；
+ *   任何篡改 / 损坏都会被立即识别，避免不可信 tgz 混入最终 ZIP。
+ *   缺失时下载侧跳过校验并 warn（保持向后兼容，不破坏历史行为）。
+ * @property os - (Optional) 平台过滤用，来源 = pnpm-lock.yaml packages 段**顶层**的
+ *   `os` 字段（与 resolution/peerDependencies 平级，不在 resolution 内），
+ *   形如 `["win32"]` / `["!linux"]`。语义同 package.json 的 `os` 字段。
+ *   缺失表示该包不限制操作系统（通用包），平台过滤时一律保留。
+ * @property cpu - (Optional) 平台过滤用，来源同 os（packages 段顶层 `cpu` 字段），
+ *   形如 `["x64"]` / `["arm64"]`。缺失表示不限 CPU 架构。
+ * @property libc - (Optional) 平台过滤用，来源同 os（packages 段顶层 `libc` 字段），
+ *   仅 linux 平台参与判定，形如 `["glibc"]` / `["musl"]`。缺失表示不限 C 库。
  */
 export interface PackageInfo {
   scope?: string;
   name: string;
   version: string;
   tarball?: string;
+  integrity?: string;
+  /** 平台过滤：npm os 字段（来源 lockfile packages 段顶层）。readonly 鼓励不可变消费 */
+  readonly os?: readonly string[];
+  /** 平台过滤：npm cpu 字段（来源 lockfile packages 段顶层） */
+  readonly cpu?: readonly string[];
+  /** 平台过滤：npm libc 字段，仅 linux 参与（来源 lockfile packages 段顶层） */
+  readonly libc?: readonly string[];
 }
 export interface PackageUrlInfo extends PackageInfo {
   url: string;

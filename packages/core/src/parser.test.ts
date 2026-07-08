@@ -128,6 +128,173 @@ describe("parseLockFile", () => {
     expect(result?.packages[0]?.tarball).toBe(patchedTarball);
   });
 
+  it("当 resolution 含 integrity 时，应将其原样透传到 packages[].integrity", async () => {
+    // 场景：lockfile 的 resolution 同时含 integrity + tarball（pnpm 标准格式）。
+    // 期望：两者都被透传到 PackageInfo，下载侧据此校验内容完整性。
+    const integrity =
+      "sha512-v2kDEe57lecTulaDIuNTPy3Ry4gLGJ6Z1O3vE1krgXZNrsQ+LFTGHVxVjcXPs17LhbZVGedAJv8XZ1tvj5FvA==";
+    const tarball = "https://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz";
+
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "lodash@4.17.21": {
+          resolution: {
+            integrity,
+            tarball,
+          },
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(1);
+    // integrity 与 tarball 都应被透传
+    expect(result?.packages[0]?.integrity).toBe(integrity);
+    expect(result?.packages[0]?.tarball).toBe(tarball);
+  });
+
+  it("patchedDependencies 场景下 key 带 (patch_hash=...) 后缀时，也应通过前缀回退命中 integrity", async () => {
+    // 关键边界：补丁包的 integrity 必须能取到（否则 patch 后的 tgz 无校验依据）。
+    // 复用与 tarball 完全一致的 getPackageMeta 前缀回退口径。
+    const integrity =
+      "sha512-patchedIntegrityValueBase64EncodedForValidationPurposesOnly==";
+
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "lodash@4.17.21(patch_hash=abc)": {
+          resolution: {
+            integrity,
+          },
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(1);
+    // 关键断言：通过补丁前缀回退命中 integrity
+    expect(result?.packages[0]?.integrity).toBe(integrity);
+  });
+
+  it("resolution 缺失 integrity 时，packages[].integrity 应为 undefined（向后兼容）", async () => {
+    // 老版本 lockfile 或非 registry 源可能没有 integrity 字段，
+    // 解析结果中的 integrity 应为 undefined（由下载侧 warn 跳过校验）。
+    const tarball = "https://registry.npmmirror.com/lodash/-/lodash-4.17.21.tgz";
+
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "lodash@4.17.21": {
+          resolution: {
+            tarball,
+          },
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(1);
+    expect(result?.packages[0]?.integrity).toBeUndefined();
+  });
+
+  // —— P2：os / cpu / libc 平台字段提取（用于平台过滤）——
+  it("当 packages 段顶层含 os / cpu / libc 时，应原样透传到 PackageInfo", async () => {
+    // 场景：平台专属原生包（典型如 @esbuild/win32-x64、lightningcss-linux-x64-gnu）
+    // 在 pnpm-lock.yaml 的 packages 段顶层声明 os / cpu / libc，用于平台过滤。
+    // 期望：三个字段都被透传到 PackageInfo，供 server 侧 matchesCurrentPlatform 判定。
+    // 注意：@esbuild/win32-x64 是 scoped 包，parsePackage 会拆成 scope=@esbuild + name=win32-x64，
+    // 因此查找时按 scope+name 匹配（与其他 scoped 包用例一致）。
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "@esbuild/win32-x64@0.21.5": {
+          resolution: {
+            integrity: "sha512-abc",
+          },
+          os: ["win32"],
+          cpu: ["x64"],
+        },
+        "lightningcss-linux-x64-gnu@1.21.0": {
+          resolution: {
+            integrity: "sha512-def",
+          },
+          os: ["linux"],
+          cpu: ["x64"],
+          libc: ["glibc"],
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(2);
+
+    // @esbuild/win32-x64：scoped 包，scope=@esbuild, name=win32-x64
+    const esbuild = result?.packages.find(
+      (p) => p.scope === "@esbuild" && p.name === "win32-x64"
+    );
+    expect(esbuild).toBeDefined();
+    expect(esbuild?.os).toEqual(["win32"]);
+    expect(esbuild?.cpu).toEqual(["x64"]);
+    // 仅声明 os+cpu 时 libc 应为 undefined
+    expect(esbuild?.libc).toBeUndefined();
+
+    // lightningcss-linux-x64-gnu：普通包，name 含连字符
+    const lightningcss = result?.packages.find(
+      (p) => p.name === "lightningcss-linux-x64-gnu"
+    );
+    expect(lightningcss).toBeDefined();
+    expect(lightningcss?.os).toEqual(["linux"]);
+    expect(lightningcss?.cpu).toEqual(["x64"]);
+    expect(lightningcss?.libc).toEqual(["glibc"]);
+  });
+
+  it("当 packages 段不含 os / cpu / libc 时（通用包），PackageInfo 这三个字段应为 undefined", async () => {
+    // 通用包（纯 JS 包，如 lodash）没有 os / cpu / libc 限制，
+    // 平台过滤时 matchesCurrentPlatform 一律返回 true（保留）。
+    // 期望：三个字段都不附加（undefined），保持向后兼容。
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "lodash@4.17.21": {
+          resolution: {
+            integrity: "sha512-xyz",
+          },
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(1);
+    expect(result?.packages[0]?.os).toBeUndefined();
+    expect(result?.packages[0]?.cpu).toBeUndefined();
+    expect(result?.packages[0]?.libc).toBeUndefined();
+  });
+
+  it("patchedDependencies 场景下 key 带 (patch_hash=...) 后缀时，也应通过前缀回退命中 os / cpu / libc", async () => {
+    // 关键边界：补丁后的原生包（罕见但合法）也必须能取到平台字段，
+    // 否则平台过滤会误判为"通用包"而保留，或在 allPlatforms=false 时漏过滤。
+    // 复用与 tarball / integrity 完全一致的 getPackageMeta 前缀回退口径。
+    vi.mocked(readWantedLockfile).mockResolvedValue({
+      packages: {
+        "@esbuild/win32-x64@0.21.5(patch_hash=abc)": {
+          resolution: {
+            integrity: "sha512-patched",
+          },
+          os: ["win32"],
+          cpu: ["x64"],
+        },
+      },
+    } as never);
+
+    const result = await parseLockFile(tempDir);
+
+    expect(result?.packages).toHaveLength(1);
+    // 关键断言：通过补丁前缀回退命中 os / cpu
+    expect(result?.packages[0]?.os).toEqual(["win32"]);
+    expect(result?.packages[0]?.cpu).toEqual(["x64"]);
+  });
+
   it("snapshots 段带 peer 后缀的 key 不应用于读取 resolution（resolution 必须取自 packages 段原始 key）", async () => {
     // 关键边界：main 在 snapshots 中以 "main@1.0.0(peer-a@2.0.0)" 出现，
     // 但 resolution 只存在于 packages 段的 "main@1.0.0" 下。
