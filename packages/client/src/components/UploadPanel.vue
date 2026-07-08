@@ -70,6 +70,26 @@
       </p>
     </div>
 
+    <!-- 全平台开关：默认关闭 = 仅下载当前平台原生包（省带宽，新默认）。
+         开启后下载所有平台的 @esbuild/*、@rollup/rollup-*、lightningcss-* 等 -->
+    <div class="space-y-1">
+      <div class="flex items-center justify-between">
+        <Toggle
+          :model-value="allPlatforms"
+          :disabled="busy"
+          label="下载全部平台原生包（默认仅当前平台）"
+          @update:model-value="$emit('update:allPlatforms', $event)"
+        />
+      </div>
+      <!-- 帮助说明：提示该选项的影响范围 -->
+      <p class="text-[10px] text-base-500 leading-relaxed">
+        默认只下当前操作系统/CPU 所需的原生包（如 Windows/x64）。勾选后会下载所有平台的
+        <span class="font-mono">@esbuild/*</span>、
+        <span class="font-mono">@rollup/rollup-*</span>、
+        <span class="font-mono">lightningcss-*</span> 等，体积增大但可在多平台复用。
+      </p>
+    </div>
+
     <!-- Upload Button -->
     <Button
       block
@@ -103,6 +123,8 @@ const props = defineProps<{
   blockCritical: boolean;
   /** Peer 储备开关（双向绑定，默认关闭） */
   includePeerReserve: boolean;
+  /** 全平台开关（双向绑定，默认关闭 = 仅当前平台，省带宽） */
+  allPlatforms: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -115,6 +137,8 @@ const emit = defineEmits<{
   (e: "update:blockCritical", value: boolean): void;
   /** Peer 储备开关变更时向上传递 */
   (e: "update:includePeerReserve", value: boolean): void;
+  /** 全平台开关变更时向上传递 */
+  (e: "update:allPlatforms", value: boolean): void;
 }>();
 
 const isDragging = ref(false);

@@ -40,19 +40,27 @@ import type { PeerReserveCandidate } from "@npm-downloader/core";
  *
  * 说明：server 的 devDependencies 里有 `@types/pacote@11.1.8`（针对 pacote v11），
  * 而运行时是 pacote@21。两版的 manifest 形状在我们要用的字段上完全一致
- * （name / version / dist.tarball）。
+ * （name / version / dist.tarball / dist.integrity）。
  * 为了不受 @types/pacote 版本漂移影响、保证严格 TS 且零隐式 any，
  * 这里声明一个本地最小接口，对 pacote.manifest 的返回值做类型断言。
  *
- * 注意：本 service 改为 **非递归** 后，只读取 name / version / dist.tarball，
- * 不再读取 dependencies / optionalDependencies。即便 manifest 实际携带这些字段，
- * 这里也不声明，避免误用为递归（参见文件顶部“为何改为非递归”说明）。
+ * 注意：本 service 改为 **非递归** 后，只读取 name / version / dist.tarball /
+ * dist.integrity，不再读取 dependencies / optionalDependencies。
+ * 即便 manifest 实际携带这些字段，这里也不声明，
+ * 避免误用为递归（参见文件顶部“为何改为非递归”说明）。
  */
 interface ManifestLike {
   name: string;
   version: string;
   dist: {
     tarball: string;
+    /**
+     * 内容完整性 SRI 字符串（pacote@21 的 manifest 实际字段为 `dist.integrity`，
+     * 来自 npm registry 的 packument）。与 lockfile 的 resolution.integrity 同格式
+     * （`sha512-<base64>`），下载侧据此校验 tgz 内容真实性。
+     * 类型断言后读取；缺失时下载侧 warn 跳过校验（保持兼容）。
+     */
+    integrity?: string;
   };
 }
 
@@ -64,6 +72,11 @@ export interface ResolvedPeerPackage {
   version: string;
   /** tarball 下载地址，来自 manifest.dist.tarball */
   tarball: string;
+  /**
+   * 内容完整性 SRI 字符串（来自 manifest.dist.integrity）。
+   * 缺失时（私有源未记录）下载侧跳过校验并 warn，不阻断下载。
+   */
+  integrity?: string;
   /**
    * 引入来源（声明方 candidate 名），便于追溯。
    * 非递归模式下，via 永远是根 peer 的 candidate.name（不存在传递依赖的 via）。
@@ -222,11 +235,17 @@ export async function resolvePeerReserve(
     }
     visited.add(resolvedSpec);
 
-    // 不可变：始终构造新对象 push，不修改 manifest
+    // 不可变：始终构造新对象 push，不修改 manifest。
+    // exactOptionalPropertyTypes 严格模式（如 core 包）：integrity 缺失时不能显式传
+    // undefined 键；server 包当前未开启该选项，但保持同样条件展开写法更稳健，
+    // 也避免未来 server 启用 strict 时回归。
     collected.push({
       name,
       version: resolvedVersion,
       tarball: manifest.dist.tarball,
+      ...(manifest.dist.integrity
+        ? { integrity: manifest.dist.integrity }
+        : {}),
       via,
     });
 
