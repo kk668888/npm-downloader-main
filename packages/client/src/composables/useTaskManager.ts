@@ -5,6 +5,26 @@ export interface TaskProgress {
   total: number;
 }
 
+/**
+ * 从接口响应体中提取给用户看的错误信息。
+ *
+ * 上传接口在校验失败时会返回 `{ error: string }`，但网络代理或服务端异常时也可能返回
+ * 非 JSON 文本。这里统一做兜底解析，保证调用方拿到的是可读的 Error，而不是继续进入
+ * “按成功任务轮询”的流程。
+ */
+const readErrorMessage = async (response: Response): Promise<string> => {
+  try {
+    const data = await response.json();
+    if (typeof data?.error === "string" && data.error.trim()) {
+      return data.error;
+    }
+  } catch {
+    // 响应不是 JSON 时继续走通用兜底文案。
+  }
+
+  return `Request failed with status ${response.status}`;
+};
+
 export function useTaskManager(serverBaseUrl: string) {
   const uploading = ref(false);
   const downloadingPackage = ref(false);
@@ -207,7 +227,14 @@ export function useTaskManager(serverBaseUrl: string) {
         method: "POST",
         body: formData,
       });
+      if (!response.ok) {
+        throw new Error(await readErrorMessage(response));
+      }
+
       const data = await response.json();
+      if (!data.taskId) {
+        throw new Error("Upload response missing taskId");
+      }
       taskId.value = data.taskId;
 
       // 从创建响应获取 token，按 taskId 存储
@@ -296,7 +323,14 @@ export function useTaskManager(serverBaseUrl: string) {
           blockCritical: blockCritical.value,
         }),
       });
+      if (!response.ok) {
+        throw new Error(await readErrorMessage(response));
+      }
+
       const data = await response.json();
+      if (!data.taskId) {
+        throw new Error("Download response missing taskId");
+      }
       packageTaskId.value = data.taskId;
 
       // 从创建响应获取 token，按 taskId 存储

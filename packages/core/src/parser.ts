@@ -11,6 +11,20 @@ const pattern: RegExp =
   /^(@[^/]+\/[^@]+|[^@]+)@(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?)/;
 
 /**
+ * lockfile 解析失败的领域错误。
+ *
+ * 这里不要让底层 @pnpm/lockfile-file 的异常被吞成 undefined：
+ * 上传接口需要区分“文件不存在 / 没有内容”和“YAML 结构损坏、存在多个文档”等真实解析错误，
+ * 否则前端只能看到泛化的 “Failed to parse lockfile or no packages found”，排查成本很高。
+ */
+export class LockfileParseError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "LockfileParseError";
+  }
+}
+
+/**
  * 根据 lockfile key 推断被跳过的原因
  */
 const inferSkipReason = (raw: string): SkippedDep["reason"] => {
@@ -89,10 +103,18 @@ const getPackageMeta = (
   if (exact) {
     return exact;
   }
+  // 兼容旧版 pnpm lockfile：packages 段 key 可能带历史前导斜杠。
+  // 包名解析阶段会去掉该斜杠，读取元数据时也必须尝试同一份 legacy key，
+  // 否则会出现“包能识别，但 integrity / tarball / os / cpu / libc 全部丢失”的隐性问题。
+  const legacyExact = packages[`/${resolutionKey}`];
+  if (legacyExact) {
+    return legacyExact;
+  }
   // 2) 补丁前缀回退：O(n) 至多扫一遍，命中即返回
   const prefix = `${resolutionKey}(`;
+  const legacyPrefix = `/${resolutionKey}(`;
   for (const key of Object.keys(packages)) {
-    if (key.startsWith(prefix)) {
+    if (key.startsWith(prefix) || key.startsWith(legacyPrefix)) {
       return packages[key];
     }
   }
@@ -143,7 +165,18 @@ export const parsePackage = (packageStr: string): PackageInfo | null => {
   if (!packageStr) {
     return null;
   }
-  const match = packageStr.match(pattern);
+  /**
+   * pnpm 不同 lockfile 版本的 packages key 形态不完全一致：
+   * - 新版常见：lodash@4.17.21、@scope/pkg@1.2.3
+   * - 旧版常见：/lodash@4.17.21、/@scope/pkg@1.2.3
+   *
+   * 前导斜杠只是 lockfile 内部 key 的历史格式，不属于 npm 包名。
+   * 如果不先归一化，旧版 lockfile 会被全部跳过，最终上传接口报“no packages found”。
+   */
+  const normalizedPackageStr = packageStr.startsWith("/")
+    ? packageStr.slice(1)
+    : packageStr;
+  const match = normalizedPackageStr.match(pattern);
   if (match) {
     const fullName = match[1];
     const version = match[2];
@@ -335,6 +368,6 @@ export const parseLockFile = async (
   } catch (error) {
     const err = error instanceof Error ? error : new Error(String(error));
     logger.error({ err }, "Error reading lockfile");
-    return undefined;
+    throw new LockfileParseError(err.message, { cause: err });
   }
 };

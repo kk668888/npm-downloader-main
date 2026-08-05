@@ -1,4 +1,13 @@
-import { parsePackage, parsePackageTgzUrl, resolvePackageUrl } from "../src/parser";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import {
+  LockfileParseError,
+  parseLockFile,
+  parsePackage,
+  parsePackageTgzUrl,
+  resolvePackageUrl,
+} from "../src/parser";
 import type { PackageInfo } from "../src/types";
 
 describe("parser module", () => {
@@ -17,6 +26,19 @@ describe("parser module", () => {
       const input = "@scope/pkg@1.2.3";
       const result = parsePackage(input) as PackageInfo;
       expect(result).toEqual({
+        scope: "@scope",
+        name: "pkg",
+        version: "1.2.3",
+      });
+    });
+
+    it("应该兼容旧版 pnpm lockfile 的前导斜杠 key", () => {
+      expect(parsePackage("/lodash@4.17.21")).toEqual({
+        name: "lodash",
+        version: "4.17.21",
+      });
+
+      expect(parsePackage("/@scope/pkg@1.2.3")).toEqual({
         scope: "@scope",
         name: "pkg",
         version: "1.2.3",
@@ -65,6 +87,101 @@ describe("parser module", () => {
       expect(resolvePackageUrl(info)).toBe(
         "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"
       );
+    });
+  });
+
+  describe("parseLockFile", () => {
+    const writeTempLockfile = (content: string): { dir: string; file: string } => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "npm-downloader-lockfile-"));
+      const file = path.join(dir, "pnpm-lock.yaml");
+      fs.writeFileSync(file, content, "utf8");
+      return { dir, file };
+    };
+
+    it("应该解析只有 packageManagerDependencies 的 pnpm 9 lockfile", async () => {
+      const { dir, file } = writeTempLockfile(`---
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      '@pnpm/exe':
+        specifier: ^11.13.0
+        version: 11.20.0
+      pnpm:
+        specifier: ^11.13.0
+        version: 11.20.0
+
+packages:
+  '@pnpm/exe@11.20.0':
+    resolution: {integrity: sha512-abc}
+    hasBin: true
+  pnpm@11.20.0:
+    resolution: {integrity: sha512-def}
+    engines: {node: '>=22.13'}
+    hasBin: true
+
+snapshots:
+  '@pnpm/exe@11.20.0': {}
+  pnpm@11.20.0: {}
+`);
+
+      try {
+        const result = await parseLockFile(file);
+
+        expect(result?.packages).toEqual([
+          { scope: "@pnpm", name: "exe", version: "11.20.0", integrity: "sha512-abc" },
+          { name: "pnpm", version: "11.20.0", integrity: "sha512-def" },
+        ]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("应该解析旧版 pnpm lockfile 中带前导斜杠的 packages key", async () => {
+      const { dir, file } = writeTempLockfile(`lockfileVersion: '5.4'
+
+packages:
+  /lodash@4.17.21:
+    resolution: {integrity: sha512-lodash}
+  /@scope/pkg@1.2.3:
+    resolution: {integrity: sha512-scoped}
+`);
+
+      try {
+        const result = await parseLockFile(file);
+
+        expect(result?.packages).toEqual([
+          { name: "lodash", version: "4.17.21", integrity: "sha512-lodash" },
+          { scope: "@scope", name: "pkg", version: "1.2.3", integrity: "sha512-scoped" },
+        ]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("应该把多文档 YAML 解析失败透传为明确的 LockfileParseError", async () => {
+      const { dir, file } = writeTempLockfile(`---
+lockfileVersion: '9.0'
+packages:
+  pnpm@11.20.0:
+    resolution: {integrity: sha512-def}
+---
+lockfileVersion: '9.0'
+packages:
+  lodash@4.17.21:
+    resolution: {integrity: sha512-abc}
+`);
+
+      try {
+        await expect(parseLockFile(file)).rejects.toThrow(LockfileParseError);
+        await expect(parseLockFile(file)).rejects.toThrow(
+          "expected a single document in the stream"
+        );
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 });

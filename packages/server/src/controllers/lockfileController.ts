@@ -6,6 +6,7 @@ import path from "path";
 import pLimit from "p-limit";
 import {
   downloadTgzFile,
+  LockfileParseError,
   parseLockFile,
   resolvePackageUrl,
   type PackageInfo,
@@ -199,8 +200,12 @@ export class LockfileController {
         tempLockfileDir = null;
       }
 
-      if (!parseResult || parseResult.packages.length === 0) {
-        throw new ValidationError("Failed to parse lockfile or no packages found");
+      if (!parseResult) {
+        throw new ValidationError("No pnpm-lock.yaml content found");
+      }
+
+      if (parseResult.packages.length === 0) {
+        throw new ValidationError("No registry packages found in lockfile");
       }
 
       const { packages, skipped } = parseResult;
@@ -269,6 +274,12 @@ export class LockfileController {
 
       if (error instanceof ValidationError) {
         return res.status(400).json({ error: error.message });
+      }
+
+      if (error instanceof LockfileParseError) {
+        return res.status(400).json({
+          error: `Failed to parse lockfile: ${error.message}`,
+        });
       }
 
       if (error instanceof MulterError && error.code === "LIMIT_FILE_SIZE") {
