@@ -89,13 +89,15 @@ export function buildExistingSpecs(
  *   - 复用 core 的 `parsePackage(`${rp.name}@${rp.version}`)` 拿到 scope/name/version，
  *     与 lockfile 解析口径完全一致（single source of truth）；
  *   - 附加 tarball = rp.tarball，保证下载侧 `resolvePackageUrl` 优先用真实地址；
+ *   - 附加 integrity = rp.integrity（若存在），保证 peer 储备补下的包也走完整性校验，
+ *     与 lockfile 主流程口径一致（防 peer 储备 tgz 被篡改 / 损坏却静默通过）；
  *   - 失败保护：parsePackage 返回 null 时（理论上不会发生，rp.name/version 必然合法），
  *     抛出明确错误，避免静默丢包。
  *
  * 不可变：始终构造新对象，不修改入参 rp。
  *
  * @param rp service 解析出的单个 peer 储备包
- * @returns 等价的 PackageInfo（含 tarball）
+ * @returns 等价的 PackageInfo（含 tarball，可能含 integrity）
  * @throws 当 parsePackage 无法解析 `${rp.name}@${rp.version}` 时抛出（防御性）
  */
 export function resolvedPeerToPackageInfo(rp: ResolvedPeerPackage): PackageInfo {
@@ -106,10 +108,12 @@ export function resolvedPeerToPackageInfo(rp: ResolvedPeerPackage): PackageInfo 
     // 但为了严格类型与不静默丢包，这里显式抛出。
     throw new Error(`无法解析 peer 储备包 spec: ${spec}`);
   }
-  // 不可变构造：基于 parsed（已含 scope?/name/version）附加 tarball 字段
+  // 不可变构造：基于 parsed（已含 scope?/name/version）附加 tarball 字段，
+  // integrity 缺失时不传该键（条件展开，避免向 PackageInfo 注入 undefined）。
   return {
     ...parsed,
     tarball: rp.tarball,
+    ...(rp.integrity ? { integrity: rp.integrity } : {}),
   };
 }
 

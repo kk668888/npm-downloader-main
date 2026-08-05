@@ -25,12 +25,14 @@
           :folder-name="folderName"
           :block-critical="blockCritical"
           :include-peer-reserve="includePeerReserve"
+          :all-platforms="allPlatforms"
           @select-file="file = $event"
           @upload="handleUpload"
           @view-logs="openLogViewer"
           @update:folder-name="folderName = $event"
           @update:block-critical="blockCritical = $event"
           @update:include-peer-reserve="includePeerReserve = $event"
+          @update:all-platforms="allPlatforms = $event"
         />
       </Card>
 
@@ -155,6 +157,7 @@ const {
   folderName,
   blockCritical,
   includePeerReserve,
+  allPlatforms,
   downloadUrl,
   packageDownloadUrl,
   uploadFile,

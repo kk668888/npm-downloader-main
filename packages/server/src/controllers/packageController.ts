@@ -5,6 +5,7 @@ import { Body, JsonController, Post, Res } from "routing-controllers";
 import pLimit from "p-limit";
 import pacote from "pacote";
 import type { FailedPackage, TaskStatus } from "@npm-downloader/types";
+import { matchesCurrentPlatform } from "@npm-downloader/core";
 import crypto from "crypto";
 import { TEMP_DIR } from "../middleware/dirs.js";
 import { upsertHistoryItem } from "../services/history.js";
@@ -72,23 +73,78 @@ export class PackageController {
 
       const allPackages = new Map<string, string>();
 
-      const resolveDependencies = async (name: string, version = "latest") => {
+      /**
+       * 递归解析依赖树,把所有需要下载的包(name@version)写入 allPackages Map。
+       *
+       * 与原实现相比的新增能力:
+       *   1. **optionalDependencies 一并递归**:在 dependencies 之外,同样遍历
+       *      manifest.optionalDependencies(合并去重,Map 天然保证同一包只解析一次)。
+       *      optional 子树解析失败保持静默跳过(由下方 try/catch 兜底,符合 optional 语义)。
+       *   2. **平台过滤(仅对非根包)**:非根包在 pacote.manifest 后用
+       *      `matchesCurrentPlatform` 判定,不匹配当前平台则**跳过该包及其整个子树**
+       *      (不加入 allPackages、不再递归)。这样可避免下载对当前机器无用的
+       *      其他平台原生包(如 `@esbuild/linux-x64` 在 win32 机器上)。
+       *   3. **根包无条件加入**:用户在 packageName 中明确指定的根包(isRoot=true)
+       *      不做平台过滤,始终解析并加入。
+       *
+       * @param name    包名(可带 scope,如 "@scope/pkg" 或 "lodash")
+       * @param version 版本范围(默认 "latest")
+       * @param isRoot  是否为用户明确指定的根包;true 时跳过平台过滤,后续递归调用一律 false
+       */
+      const resolveDependencies = async (
+        name: string,
+        version = "latest",
+        isRoot = false
+      ) => {
         try {
           const manifest = await pacote.manifest(`${name}@${version}`);
           const pkgName = manifest.name;
           const pkgVersion = manifest.version;
           const key = `${pkgName}@${pkgVersion}`;
 
+          // —— 去重:已解析过的包不再重复处理 ——
           if (allPackages.has(key)) {
             return;
           }
+
+          // —— 平台过滤:非根包不匹配当前平台则跳过该包及其子树 ——
+          // 注:pacote.manifest 默认返回 AbbreviatedManifest,@types/pacote 该类型
+          // 未声明 os/cpu/libc,但 npm registry 的 corgi manifest
+          // (application/vnd.npm.install-v1+json)运行时实际包含这些字段。
+          // 此处局部断言为带平台字段的子集,避免 fullMetadata:true 带来的额外 packument
+          // 请求开销;若某些私有 registry 不返回这些字段,matchesPlatform 在 undefined
+          // 入参下退化为"不过滤"(安全降级,不误剔除任何包)。
+          const platformManifest = manifest as typeof manifest & {
+            os?: string[];
+            cpu?: string[];
+            libc?: string[];
+          };
+          if (
+            !isRoot &&
+            !matchesCurrentPlatform({
+              os: platformManifest.os,
+              cpu: platformManifest.cpu,
+              libc: platformManifest.libc,
+            })
+          ) {
+            return;
+          }
+
           allPackages.set(key, pkgVersion);
 
-          const dependencies = manifest.dependencies || {};
-          for (const [depName, depVersion] of Object.entries(dependencies)) {
-            await resolveDependencies(depName, depVersion);
+          // —— 合并 dependencies + optionalDependencies 一并递归 ——
+          // spread 顺序:dependencies 优先,optionalDependencies 覆盖同 key
+          // (实际场景中同 key 几乎不存在;Map 去重保证语义一致性)
+          const deps: Record<string, string> = {
+            ...(manifest.dependencies || {}),
+            ...(manifest.optionalDependencies || {}),
+          };
+          for (const [depName, depVersion] of Object.entries(deps)) {
+            // 递归调用一律按"非根"处理:只有用户最初指定的那个包才是根
+            await resolveDependencies(depName, depVersion, false);
           }
         } catch (error) {
+          // optionalDependencies 子树解析失败在此静默吞掉,符合 optional 语义
           console.error(`Failed to resolve ${name}@${version}`, error);
         }
       };
@@ -109,7 +165,7 @@ export class PackageController {
             version = packageName.substring(lastAtIndex + 1);
           }
 
-          await resolveDependencies(name, version);
+          await resolveDependencies(name, version, true);
           addTaskLog(taskId, "info", `Resolved ${allPackages.size} packages`);
 
           const mainPackageKey = allPackages.keys().next().value as string | undefined;

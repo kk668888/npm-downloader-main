@@ -6,6 +6,7 @@ import path from "path";
 import pLimit from "p-limit";
 import {
   downloadTgzFile,
+  LockfileParseError,
   parseLockFile,
   resolvePackageUrl,
   type PackageInfo,
@@ -43,6 +44,10 @@ import {
   racePeerReserveWithTimeout,
   type RacePeerReserveResult,
 } from "../utils/peerReserveMerge.js";
+import {
+  filterPackagesByCurrentPlatform,
+  parseAllPlatformsFlag,
+} from "../utils/platformFilter.js";
 import { retryWithBackoff } from "../utils/retry.js";
 import { createZip, formatBytes } from "../utils/zip.js";
 
@@ -195,8 +200,12 @@ export class LockfileController {
         tempLockfileDir = null;
       }
 
-      if (!parseResult || parseResult.packages.length === 0) {
-        throw new ValidationError("Failed to parse lockfile or no packages found");
+      if (!parseResult) {
+        throw new ValidationError("No pnpm-lock.yaml content found");
+      }
+
+      if (parseResult.packages.length === 0) {
+        throw new ValidationError("No registry packages found in lockfile");
       }
 
       const { packages, skipped } = parseResult;
@@ -220,6 +229,10 @@ export class LockfileController {
       const includePeerReserve = parseIncludePeerReserveFlag(
         req.body?.includePeerReserve
       );
+      // P2：全平台开关。默认 false = **仅下载当前平台兼容包**（新默认，省带宽）；
+      // true = 全平台下载（行为与 P2 之前一致，用于离线镜像分发到多平台）。
+      // 字段名固定为 allPlatforms，前端沿用 includePeerReserve 的数据链路传递。
+      const allPlatforms = parseAllPlatformsFlag(req.body?.allPlatforms);
 
       setTaskStatus(taskId, "pending", "准备中...", undefined, undefined, folderName);
 
@@ -234,7 +247,7 @@ export class LockfileController {
 
       const taskStatusItem = getTaskStatus(taskId);
 
-      // 把 includePeerReserve 与 candidates 一并传入 processAll：
+      // 把 includePeerReserve / allPlatforms 与 candidates 一并传入 processAll：
       // peer 储备解析涉及联网（pacote），必须放在异步段（audit 之前），
       // 不能放在请求同步段，否则会阻塞 HTTP 响应。
       processAll(
@@ -244,7 +257,8 @@ export class LockfileController {
         folderName,
         blockCritical,
         includePeerReserve,
-        parseResult.peerReserveCandidates
+        parseResult.peerReserveCandidates,
+        allPlatforms
       ).catch((error) => {
         console.error("Lockfile processing failed:", error);
       });
@@ -260,6 +274,12 @@ export class LockfileController {
 
       if (error instanceof ValidationError) {
         return res.status(400).json({ error: error.message });
+      }
+
+      if (error instanceof LockfileParseError) {
+        return res.status(400).json({
+          error: `Failed to parse lockfile: ${error.message}`,
+        });
       }
 
       if (error instanceof MulterError && error.code === "LIMIT_FILE_SIZE") {
@@ -279,7 +299,8 @@ async function processAll(
   folderName?: string,
   blockCritical?: boolean,
   includePeerReserve: boolean = false,
-  peerReserveCandidates: PeerReserveCandidate[] = []
+  peerReserveCandidates: PeerReserveCandidate[] = [],
+  allPlatforms: boolean = false
 ): Promise<void> {
   createTaskAbortController(taskId);
 
@@ -295,6 +316,27 @@ async function processAll(
       peerReserveCandidates
     );
 
+    // —— P2：平台过滤（peer 储备合并之后、audit 之前）——
+    // 默认 allPlatforms=false = 仅下载当前平台兼容包（省带宽，新默认）；
+    // allPlatforms=true = 全平台下载（行为与 P2 之前一致，用于离线镜像分发到多平台）。
+    //   - 通用包（无 os/cpu/libc）matchesCurrentPlatform 返回 true，保留；
+    //   - peer 储备合并的包通常无平台字段，保留；
+    //   - 被过滤的包不计入失败，但通过 warn 日志记录跳过数量。
+    // immutability：filter 返回新数组，不修改 resolvedPackages。
+    const filteredPackages = allPlatforms
+      ? resolvedPackages
+      : filterPackagesByCurrentPlatform(resolvedPackages);
+
+    if (filteredPackages.length < resolvedPackages.length) {
+      const skippedCount = resolvedPackages.length - filteredPackages.length;
+      addTaskLog(
+        taskId,
+        "warn",
+        `平台过滤：跳过 ${skippedCount} 个非当前平台包（当前 ${process.platform}/${process.arch}${process.platform === "linux" ? `/${process.env["NPM_DOWNLOADER_LIBC"] ?? "glibc"}` : ""}，如需全平台下载请勾选"下载全部平台原生包"）`
+      );
+    }
+
+    // 后续 audit / packageBySpec / 下载全部使用过滤后的 filteredPackages
     setTaskStatus(taskId, "auditing", "正在审计包安全...");
     upsertHistoryItem(taskId, {
       status: "auditing",
@@ -303,7 +345,7 @@ async function processAll(
 
     const auditReport = await auditPackages(
       taskId,
-      resolvedPackages.map((pkg) => ({
+      filteredPackages.map((pkg) => ({
         name: getFullPackageName(pkg),
         version: pkg.version,
       })),
@@ -369,17 +411,17 @@ async function processAll(
     fs.mkdirSync(taskDir, { recursive: true });
 
     const packageBySpec = new Map<string, PackageInfo>(
-      resolvedPackages.map((pkg) => [`${getFullPackageName(pkg)}@${pkg.version}`, pkg])
+      filteredPackages.map((pkg) => [`${getFullPackageName(pkg)}@${pkg.version}`, pkg])
     );
 
-    const totalPackages = resolvedPackages.length;
+    const totalPackages = filteredPackages.length;
     const limit = pLimit(DOWNLOAD_CONCURRENCY);
     let successCount = 0;
     let failCount = 0;
     let completedCount = 0;
     const failedPackages: FailedPackage[] = [];
 
-    const downloadPromises = resolvedPackages.map((pkg) =>
+    const downloadPromises = filteredPackages.map((pkg) =>
       limit(async () => {
         if (isTaskCancelled(taskId)) {
           return;
@@ -480,7 +522,7 @@ async function processAll(
       );
     }
 
-    const missing = findMissingPackages(taskDir, resolvedPackages);
+    const missing = findMissingPackages(taskDir, filteredPackages);
     const allFailedPackages = mergeMissingFailures(failedPackages, missing);
     if (missing.length > 0) {
       addTaskLog(taskId, "warn", `检测到 ${missing.length} 个包文件缺失，已按失败处理`);

@@ -5,6 +5,26 @@ export interface TaskProgress {
   total: number;
 }
 
+/**
+ * 从接口响应体中提取给用户看的错误信息。
+ *
+ * 上传接口在校验失败时会返回 `{ error: string }`，但网络代理或服务端异常时也可能返回
+ * 非 JSON 文本。这里统一做兜底解析，保证调用方拿到的是可读的 Error，而不是继续进入
+ * “按成功任务轮询”的流程。
+ */
+const readErrorMessage = async (response: Response): Promise<string> => {
+  try {
+    const data = await response.json();
+    if (typeof data?.error === "string" && data.error.trim()) {
+      return data.error;
+    }
+  } catch {
+    // 响应不是 JSON 时继续走通用兜底文案。
+  }
+
+  return `Request failed with status ${response.status}`;
+};
+
 export function useTaskManager(serverBaseUrl: string) {
   const uploading = ref(false);
   const downloadingPackage = ref(false);
@@ -28,6 +48,11 @@ export function useTaskManager(serverBaseUrl: string) {
   // 开启后服务端会联网解析 peerDependencies 声明但未安装的可选 peer 及其完整依赖树，
   // 一并打包进 ZIP（用于离线镜像）。会让产物体积显著增大，故默认不勾选，需用户显式开启。
   const includePeerReserve = ref(false);
+
+  // 全平台开关：默认关闭 = 仅下载当前平台原生包（省带宽，P2 新默认）。
+  // 开启后服务端会下载所有平台的 @esbuild/*、@rollup/rollup-*、lightningcss-* 等
+  // 平台专属原生包（用于离线镜像分发到多平台）。会让产物体积增大，故默认不勾选。
+  const allPlatforms = ref(false);
 
   // 审计相关状态
   const auditReport = ref<AuditReport | null>(null);
@@ -193,13 +218,23 @@ export function useTaskManager(serverBaseUrl: string) {
     // Peer 储备开关：与 blockCritical 传法一致，始终携带布尔字符串。
     // 后端默认按 false 处理，未勾选时传 false 即可（行为与历史完全一致）。
     formData.append("includePeerReserve", String(includePeerReserve.value));
+    // 全平台开关：与 includePeerReserve 传法一致，始终携带布尔字符串。
+    // 后端默认按 false 处理（仅当前平台，P2 新默认）；勾选时传 true 走全平台下载。
+    formData.append("allPlatforms", String(allPlatforms.value));
 
     try {
       const response = await fetch(`${serverBaseUrl}/api/upload`, {
         method: "POST",
         body: formData,
       });
+      if (!response.ok) {
+        throw new Error(await readErrorMessage(response));
+      }
+
       const data = await response.json();
+      if (!data.taskId) {
+        throw new Error("Upload response missing taskId");
+      }
       taskId.value = data.taskId;
 
       // 从创建响应获取 token，按 taskId 存储
@@ -288,7 +323,14 @@ export function useTaskManager(serverBaseUrl: string) {
           blockCritical: blockCritical.value,
         }),
       });
+      if (!response.ok) {
+        throw new Error(await readErrorMessage(response));
+      }
+
       const data = await response.json();
+      if (!data.taskId) {
+        throw new Error("Download response missing taskId");
+      }
       packageTaskId.value = data.taskId;
 
       // 从创建响应获取 token，按 taskId 存储
@@ -399,6 +441,7 @@ export function useTaskManager(serverBaseUrl: string) {
     folderName,
     blockCritical,
     includePeerReserve,
+    allPlatforms,
     auditReport,
     showingAuditReport,
     isAwaitingAudit,
