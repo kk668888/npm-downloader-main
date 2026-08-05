@@ -1,4 +1,7 @@
 import { readWantedLockfile } from "@pnpm/lockfile-file";
+import fs from "fs";
+import os from "os";
+import path from "path";
 import type {
   PackageInfo,
   PeerReserveCandidate,
@@ -23,6 +26,80 @@ export class LockfileParseError extends Error {
     this.name = "LockfileParseError";
   }
 }
+
+type WantedLockfile = NonNullable<Awaited<ReturnType<typeof readWantedLockfile>>>;
+type MaybeWantedLockfile = Awaited<ReturnType<typeof readWantedLockfile>>;
+
+/**
+ * 判断底层 YAML 解析错误是否来自“同一个文件里存在多个 YAML document”。
+ *
+ * pnpm-lock.yaml 正常只应该是一个 YAML document，但用户从 Markdown、聊天窗口、
+ * 工具导出内容里保存文件时，经常会把 `---` 分隔线一起带进去。@pnpm/lockfile-file
+ * 对此会直接报 “expected a single document in the stream, but found more”。
+ */
+const isMultipleYamlDocumentsError = (error: Error): boolean => {
+  return error.message.includes("expected a single document in the stream");
+};
+
+/**
+ * 把 YAML 文本按 standalone `---` 拆成多个 document。
+ *
+ * 只把“独占一行”的 `---` 当作 document separator；依赖版本、完整性哈希、URL
+ * 里的普通 `---` 不会被误拆。开头的 `---` 只是 YAML 显式文档起始标记，会产生
+ * 一个空片段，后续会被过滤掉。
+ */
+const splitYamlDocuments = (content: string): string[] => {
+  return content
+    .split(/^\s*---\s*$/m)
+    .map((doc) => doc.trim())
+    .filter((doc) => doc.length > 0);
+};
+
+/**
+ * 从多个 YAML document 中选择真正的 pnpm lockfile 文档。
+ *
+ * 选择条件保持保守：必须包含 lockfileVersion，并且至少包含 packages 或 importers。
+ * 这样可以兼容“文件前后误带 Markdown frontmatter/分隔线”的情况，同时避免把普通说明文档
+ * 当成 lockfile 继续解析。
+ */
+const pickPnpmLockfileDocument = (documents: readonly string[]): string | undefined => {
+  return documents.find((doc) => {
+    const hasLockfileVersion = /^lockfileVersion\s*:/m.test(doc);
+    const hasLockfileBody = /^(packages|importers)\s*:/m.test(doc);
+    return hasLockfileVersion && hasLockfileBody;
+  });
+};
+
+/**
+ * 多 document YAML 的兼容读取路径。
+ *
+ * 这里仍然复用 @pnpm/lockfile-file 做真正的 pnpm lockfile 解析，而不是自己手写 YAML 解析：
+ * 1) 先从原文件中挑出 pnpm lockfile document；
+ * 2) 写入临时 pnpm-lock.yaml；
+ * 3) 再交给 readWantedLockfile 解析。
+ *
+ * 这样能保持 lockfile schema、版本兼容、字段归一化都与 pnpm 官方解析器一致。
+ */
+const readSinglePnpmDocument = async (file: string): Promise<MaybeWantedLockfile> => {
+  const content = fs.readFileSync(file, "utf8");
+  const lockfileDocument = pickPnpmLockfileDocument(splitYamlDocuments(content));
+
+  if (!lockfileDocument) {
+    throw new LockfileParseError(
+      "Multiple YAML documents found, but none looks like a pnpm lockfile"
+    );
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "npm-downloader-lockfile-"));
+  try {
+    fs.writeFileSync(path.join(tempDir, "pnpm-lock.yaml"), `${lockfileDocument}\n`, "utf8");
+    return await readWantedLockfile(tempDir, {
+      ignoreIncompatible: false,
+    });
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+};
 
 /**
  * 根据 lockfile key 推断被跳过的原因
@@ -207,9 +284,22 @@ export const parseLockFile = async (
   try {
     const { dir, file } = ensureLockFile(lockfilePath);
     logger.info(`Using lockfile: ${file}`);
-    const lockfile = await readWantedLockfile(dir, {
-      ignoreIncompatible: false,
-    });
+    let lockfile: MaybeWantedLockfile;
+    try {
+      lockfile = await readWantedLockfile(dir, {
+        ignoreIncompatible: false,
+      });
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (!isMultipleYamlDocumentsError(err)) {
+        throw err;
+      }
+
+      logger.warn(
+        "Lockfile contains multiple YAML documents; trying to parse the pnpm-lock.yaml document only"
+      );
+      lockfile = await readSinglePnpmDocument(file);
+    }
     if (!lockfile) {
       return undefined;
     }

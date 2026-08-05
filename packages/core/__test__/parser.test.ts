@@ -161,14 +161,37 @@ packages:
       }
     });
 
-    it("应该把多文档 YAML 解析失败透传为明确的 LockfileParseError", async () => {
+    it("应该从多文档 YAML 中选择 pnpm lockfile 文档继续解析", async () => {
       const { dir, file } = writeTempLockfile(`---
+title: copied from markdown
+---
 lockfileVersion: '9.0'
 packages:
   pnpm@11.20.0:
     resolution: {integrity: sha512-def}
+snapshots:
+  pnpm@11.20.0: {}
 ---
-lockfileVersion: '9.0'
+note: trailing markdown section
+`);
+
+      try {
+        const result = await parseLockFile(file);
+
+        expect(result?.packages).toEqual([
+          { name: "pnpm", version: "11.20.0", integrity: "sha512-def" },
+        ]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("多文档 YAML 中没有 pnpm lockfile 文档时应该给出明确错误", async () => {
+      const { dir, file } = writeTempLockfile(`---
+title: copied from markdown
+---
+note: no lockfile here
+---
 packages:
   lodash@4.17.21:
     resolution: {integrity: sha512-abc}
@@ -177,7 +200,7 @@ packages:
       try {
         await expect(parseLockFile(file)).rejects.toThrow(LockfileParseError);
         await expect(parseLockFile(file)).rejects.toThrow(
-          "expected a single document in the stream"
+          "Multiple YAML documents found, but none looks like a pnpm lockfile"
         );
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
